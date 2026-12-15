@@ -237,13 +237,23 @@ func actorLinked(a, b Person) bool {
 	return a.ActorId == b.Id || b.ActorId == a.Id
 }
 
-// normalizeEmail returns the bare address in lower case, so "Jo <JO@x.com>"
-// and " jo@x.com" compare equal.
+// normalizeEmail returns the bare address in lower case with any "+tag"
+// removed from the part before the @, so "Jo <JO+xmas@x.com>" and
+// " jo@x.com" compare equal. Dots are left alone.
 func normalizeEmail(s string) string {
 	if addr, err := mail.ParseAddress(s); err == nil {
 		s = addr.Address
 	}
-	return strings.ToLower(strings.TrimSpace(s))
+	s = strings.ToLower(strings.TrimSpace(s))
+	at := strings.LastIndex(s, "@")
+	if at < 0 {
+		return s
+	}
+	local, domain := s[:at], s[at:]
+	if plus := strings.Index(local, "+"); plus > 0 {
+		local = local[:plus]
+	}
+	return local + domain
 }
 
 func dataError(message string, value any) error {

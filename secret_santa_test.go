@@ -321,6 +321,9 @@ func TestSharedEmailValidation(t *testing.T) {
 	}{
 		"not linked":                   {[]Person{withEmail(person("a", ""), "fam@example.com"), withEmail(person("b", ""), "fam@example.com")}, false},
 		"case and spacing still match": {[]Person{withEmail(person("a", ""), "Fam@Example.com"), withEmail(person("b", ""), " fam@example.com ")}, false},
+		"plus tag still matches":       {[]Person{withEmail(person("a", ""), "fam+mom@example.com"), withEmail(person("b", ""), "fam+dad@example.com")}, false},
+		"plus tag vs untagged":         {[]Person{withEmail(person("a", ""), "Fam+Xmas@Example.com"), withEmail(person("b", ""), "fam@example.com")}, false},
+		"plus tag on-behalf pair":      {[]Person{withEmail(person("a", "b"), "fam+a@example.com"), withEmail(person("b", ""), "fam+b@example.com")}, true},
 		"display name still matches":   {[]Person{withEmail(person("a", ""), "Fam <fam@example.com>"), withEmail(person("b", ""), "fam@example.com")}, false},
 		"on-behalf pair":               {[]Person{withEmail(person("a", "b"), "fam@example.com"), withEmail(person("b", ""), "FAM@example.com")}, true},
 		"on-behalf pair, reversed":     {[]Person{withEmail(person("a", ""), "fam@example.com"), withEmail(person("b", "a"), "fam@example.com")}, true},
@@ -411,5 +414,42 @@ func writeJSON(t *testing.T, path string, v any) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(toJson(v)), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNormalizeEmail(t *testing.T) {
+	cases := map[string]string{
+		"jo@example.com":           "jo@example.com",
+		"  JO@Example.COM ":        "jo@example.com",
+		"Jo <jo+xmas@example.com>": "jo@example.com",
+		"jo+a+b@example.com":       "jo@example.com",
+		"jo.smith+tag@example.com": "jo.smith@example.com", // dots are kept
+		"+tag@example.com":         "+tag@example.com",     // nothing before the + to keep
+	}
+	for in, want := range cases {
+		if got := normalizeEmail(in); got != want {
+			t.Errorf("normalizeEmail(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if normalizeEmail("jo.smith@example.com") == normalizeEmail("josmith@example.com") {
+		t.Error("dots should not be ignored")
+	}
+}
+
+func TestPlusTaggedInboxPairNeverDrawsEachOther(t *testing.T) {
+	data := []Address{
+		house("1 A St", "Mesa", withEmail(person("a", "b"), "fam+a@example.com"), withEmail(person("b", ""), "fam+b@example.com")),
+		house("2 B St", "Mesa", person("c", ""), person("d", "")),
+	}
+	if err := validateData(data); err != nil {
+		t.Fatal(err)
+	}
+	rules := RulesConfig{AllowSameResidenceExchange: true}
+	for seed := uint64(0); seed < 2000; seed++ {
+		as, err := generateSecretSantaAssignments(data, rules, testRNG(seed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDraw(t, data, rules, as)
 	}
 }

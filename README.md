@@ -21,7 +21,7 @@ With `smtp.enabled` set to `false` the program makes and saves the draw without 
 - Nobody draws themselves.
 - With `allow_same_residence_exchange` off, nobody draws someone from their own household. A household is the full mailing address (street, city, state, zip), compared ignoring case, spacing and punctuation.
 - If a person has an `actor_id`, their email goes to the actor instead, and they will never draw their own actor. Otherwise the actor would read the email that names them as the recipient and learn who their Secret Santa is.
-- Two people may share an email address only when one buys on behalf of the other (one's `actor_id` is the other's `id`). Any other shared address stops the run before the draw. Addresses are compared ignoring case, spacing and display names. A shared on-behalf pair never draws each other, since both read the same inbox.
+- Two people may share an email address only when one buys on behalf of the other (one's `actor_id` is the other's `id`). Any other shared address stops the run before the draw. Addresses are compared ignoring case, spacing, display names and any "+tag" before the @ (so `fam+mom@x.com` and `fam@x.com` count as one address). Dots are not ignored. A shared on-behalf pair never draws each other, since both read the same inbox.
 - Impossible setups are reported up front, for example fewer than 2 people, or one household with more than half the participants while same-household pairs are off.
 
 ## Configuration JSON
