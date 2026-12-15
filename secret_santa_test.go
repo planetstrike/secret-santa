@@ -242,7 +242,7 @@ func TestSendPendingResumesAfterFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	draw := newSavedDraw(as)
+	draw := newSavedDraw(as, drawFingerprint(data, RulesConfig{}))
 	if err := saveDraw(config.AssignmentsFile, draw); err != nil {
 		t.Fatal(err)
 	}
@@ -253,19 +253,19 @@ func TestSendPendingResumesAfterFailure(t *testing.T) {
 
 	var sentTo []string
 	failAt := 3
-	send := func(addr string, _ smtp.Auth, from string, to []string, _ []byte) error {
-		if from != "santa@example.com" || len(to) != 1 || strings.ContainsAny(to[0], "<> ") {
+	send := func(addr string, _ smtp.Auth, from, to string, _ []byte) (sendOutcome, error) {
+		if from != "santa@example.com" || strings.ContainsAny(to, "<> ") {
 			t.Fatalf("envelope must use bare addresses, got from=%q to=%q", from, to)
 		}
 		if len(sentTo) == failAt {
 			failAt = -1
-			return errors.New("boom")
+			return notSent, errors.New("boom")
 		}
-		sentTo = append(sentTo, to[0])
-		return nil
+		sentTo = append(sentTo, to)
+		return accepted, nil
 	}
 
-	if err := sendPending(config, draw, emails, send); err == nil || !strings.Contains(err.Error(), "run again") {
+	if err := sendPending(config, draw, emails, send, false); err == nil || !strings.Contains(err.Error(), "run again") {
 		t.Fatalf("expected a resumable failure, got %v", err)
 	}
 	if len(sentTo) != 3 {
@@ -277,7 +277,7 @@ func TestSendPendingResumesAfterFailure(t *testing.T) {
 	if err != nil || reloaded.sentCount() != 3 {
 		t.Fatalf("saved progress wrong: %v, sent=%d", err, reloaded.sentCount())
 	}
-	again, err := reloaded.resolve(createResidentMap(data))
+	again, err := reloaded.resolve(createResidentMap(data), RulesConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestSendPendingResumesAfterFailure(t *testing.T) {
 			t.Fatal("resumed draw differs from the original")
 		}
 	}
-	if err := sendPending(config, reloaded, emails, send); err != nil {
+	if err := sendPending(config, reloaded, emails, send, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(sentTo) != len(as) {
@@ -305,9 +305,9 @@ func TestStaleDrawRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	draw := newSavedDraw(as)
+	draw := newSavedDraw(as, "")
 	data[2].Residents = append(data[2].Residents, person("c3", ""))
-	if _, err := draw.resolve(createResidentMap(data)); !errors.Is(err, errStaleDraw) {
+	if _, err := draw.resolve(createResidentMap(data), RulesConfig{}); !errors.Is(err, errStaleDraw) {
 		t.Fatalf("adding a person should invalidate the saved draw, got %v", err)
 	}
 }
@@ -379,7 +379,7 @@ func TestSavedDrawCheckedForSharedInbox(t *testing.T) {
 	draw := &savedDraw{Assignments: []savedAssignment{
 		{From: "a", To: "c"}, {From: "b", To: "a"}, {From: "c", To: "d"}, {From: "d", To: "b"},
 	}}
-	if _, err := draw.resolve(createResidentMap(data)); !errors.Is(err, errUnsafeDraw) {
+	if _, err := draw.resolve(createResidentMap(data), RulesConfig{AllowSameResidenceExchange: true}); !errors.Is(err, errUnsafeDraw) {
 		t.Fatalf("expected the saved draw to be refused, got %v", err)
 	}
 }
@@ -401,7 +401,7 @@ func TestRunStopsOnSharedEmailBeforeDrawing(t *testing.T) {
 		SMTP:             SMTPConfig{Enabled: true, Host: "unused.invalid", Port: 587, SenderEmail: "santa@example.com"},
 	})
 
-	err := run(cfgFile)
+	err := run(cfgFile, runOptions{})
 	if err == nil || !strings.Contains(err.Error(), "share the email address") {
 		t.Fatalf("expected shared-email error, got %v", err)
 	}

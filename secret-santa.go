@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"math/rand/v2"
 	"net/mail"
@@ -16,20 +17,47 @@ const smtpPasswordEnv = "SECRET_SANTA_SMTP_PASSWORD"
 
 const defaultAssignmentsFile = "assignments.json"
 
+// runOptions are the command-line switches for handling emails whose delivery
+// couldn't be confirmed.
+type runOptions struct {
+	// ResendUnconfirmed sends unconfirmed emails again.
+	ResendUnconfirmed bool
+	// MarkSent lists givers whose unconfirmed email the organizer has checked
+	// did arrive.
+	MarkSent []string
+}
+
 func main() {
-	if len(os.Args) < 2 {
+	var opts runOptions
+	var markSent string
+	flag.BoolVar(&opts.ResendUnconfirmed, "resend-unconfirmed", false,
+		"send again any email the mail server may or may not have accepted")
+	flag.StringVar(&markSent, "mark-sent", "",
+		"comma-separated giver ids whose unconfirmed email you checked did arrive")
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "usage: secret-santa [-resend-unconfirmed] [-mark-sent id,id] config.json")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	if flag.NArg() < 1 {
 		fmt.Println("Please provide a configuration json file (config.json)")
 		fmt.Println("example: secret-santa config.json")
 		os.Exit(2)
 	}
+	for _, id := range strings.Split(markSent, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			opts.MarkSent = append(opts.MarkSent, id)
+		}
+	}
 
-	if err := run(os.Args[1]); err != nil {
+	if err := run(flag.Arg(0), opts); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }
 
-func run(configFileName string) error {
+func run(configFileName string, opts runOptions) error {
 	config, err := loadConfig(configFileName)
 	if err != nil {
 		return err
@@ -45,6 +73,15 @@ func run(configFileName string) error {
 	assignments, draw, err := loadOrCreateDraw(config, addresses, residents)
 	if err != nil {
 		return err
+	}
+
+	if len(opts.MarkSent) > 0 {
+		if err := draw.markSent(opts.MarkSent); err != nil {
+			return err
+		}
+		if err := saveDraw(config.AssignmentsFile, draw); err != nil {
+			return err
+		}
 	}
 
 	// Render every email before sending any, so a template error can't leave
@@ -65,22 +102,22 @@ func run(configFileName string) error {
 		return nil
 	}
 
-	return sendPending(config, draw, emails, smtpSender)
+	return sendPending(config, draw, emails, smtpSend, opts.ResendUnconfirmed)
 }
 
 func loadOrCreateDraw(config *Config, addresses []Address, residents map[string]Resident) ([]SecretSantaAssignment, *savedDraw, error) {
+	fingerprint := drawFingerprint(addresses, config.Rules)
+
 	draw, err := loadSavedDraw(config.AssignmentsFile)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	if draw != nil {
-		assignments, err := draw.resolve(residents)
+		assignments, err := useSavedDraw(config, draw, residents, fingerprint)
 		if err != nil {
 			return nil, nil, err
 		}
-		fmt.Printf("Reusing the saved draw in %s (%d of %d emails already sent). Delete that file to draw again.\n",
-			config.AssignmentsFile, draw.sentCount(), len(draw.Assignments))
 		return assignments, draw, nil
 	}
 
@@ -89,11 +126,38 @@ func loadOrCreateDraw(config *Config, addresses []Address, residents map[string]
 		return nil, nil, err
 	}
 
-	draw = newSavedDraw(assignments)
+	draw = newSavedDraw(assignments, fingerprint)
 	if err := saveDraw(config.AssignmentsFile, draw); err != nil {
 		return nil, nil, err
 	}
 	return assignments, draw, nil
+}
+
+// useSavedDraw checks a saved draw against the current data and settings.
+// Every pairing rule is always re-checked. If anything changed and no email has
+// gone out yet, the draw is refused so a fresh one is made from the current
+// details. If some emails already went out, a redraw would give those people
+// stale pairings, so the draw is kept as long as every pairing still passes.
+func useSavedDraw(config *Config, draw *savedDraw, residents map[string]Resident, fingerprint string) ([]SecretSantaAssignment, error) {
+	assignments, err := draw.resolve(residents, config.Rules)
+	if err != nil {
+		return nil, err
+	}
+
+	if draw.Fingerprint != fingerprint {
+		if !draw.anyEmailOut() {
+			return nil, errChangedBeforeSend
+		}
+		fmt.Println("Warning: people's details or the rules changed after some emails from this draw went out. Every pairing still passes the rules, so the rest will go out with the current details.")
+		draw.Fingerprint = fingerprint
+		if err := saveDraw(config.AssignmentsFile, draw); err != nil {
+			return nil, err
+		}
+	}
+
+	fmt.Printf("Reusing the saved draw in %s (%d of %d emails already sent). Delete that file to draw again.\n",
+		config.AssignmentsFile, draw.sentCount(), len(draw.Assignments))
+	return assignments, nil
 }
 
 var globalConfig Config

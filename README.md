@@ -3,14 +3,28 @@ Randomized gift exchange emailer.
 
 Requires Go 1.22 or later. Run with `go run . config.json`.
 
+Options go before the config file:
+
+| Option | What it does |
+|---|---|
+| `-mark-sent id,id` | Marks those givers' emails as delivered after you've checked they arrived. |
+| `-resend-unconfirmed` | Sends again any email whose delivery couldn't be confirmed. |
+
 ## How a run works
 
 1. The data file is validated.
 2. If `assignments_file` doesn't exist yet, a new draw is made and saved there **before any email is sent**. If it exists, that saved draw is reused.
 3. Every email is rendered before any is sent.
-4. Emails are sent one by one, and each is marked as sent in `assignments_file` right away. If a send fails, fix the problem and run the program again: only the unsent emails go out, and nobody's pairing changes.
+4. Emails are sent one by one, and each is marked as sent in `assignments_file` as soon as the mail server accepts it. If the server refuses one, fix the problem and run the program again: only the unsent emails go out, and nobody's pairing changes.
+5. If the connection drops after the whole email reached the server but before it replied, the email may or may not have been delivered. It's marked unconfirmed, the rest still go out, and it is **not** sent again on later runs. Ask that person whether it arrived, then run with `-mark-sent <giver id>` if it did, or `-resend-unconfirmed` to send it again. The run ends with an error naming the giver ids until each one is settled.
 
-To draw again from scratch, delete `assignments_file`. A saved draw is refused if people were added to or removed from the data file since it was made, or if it would now send anyone the email that names their own Secret Santa.
+To draw again from scratch, delete `assignments_file`. Every time a saved draw is reused, all the pairing rules are checked again against the current data file and settings. The draw is refused if:
+
+- people were added or removed since it was made,
+- any pairing now breaks a rule, for example because an `actor_id` or email changed so that someone would receive the email naming them as the recipient, or
+- anything that affects the draw (an `actor_id`, email, address or `allow_same_residence_exchange`) changed and no email from it has gone out yet. Delete `assignments_file` to draw again with the current details.
+
+If some emails already went out and you then fix a detail such as a mistyped address, the draw is kept as long as every pairing still passes the rules, since redrawing would give the people already emailed the wrong pairings.
 
 With `smtp.enabled` set to `false` the program makes and saves the draw without sending anything, so you can check the HTML first and send the same draw later.
 

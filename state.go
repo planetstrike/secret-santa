@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 )
 
 // savedDraw is the draw written to disk before any email goes out, so a failed
@@ -16,6 +20,8 @@ import (
 //
 // Anyone who opens this file sees every pairing.
 type savedDraw struct {
+	// Fingerprint of the participant details and rules the draw was made from.
+	Fingerprint string            `json:"fingerprint"`
 	Assignments []savedAssignment `json:"assignments"`
 }
 
@@ -23,10 +29,14 @@ type savedAssignment struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 	Sent bool   `json:"sent"`
+	// Unconfirmed means the connection failed after the message was handed to
+	// the mail server, so it may or may not have been delivered. These are not
+	// resent automatically.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
 }
 
-func newSavedDraw(assignments []SecretSantaAssignment) *savedDraw {
-	d := &savedDraw{Assignments: make([]savedAssignment, len(assignments))}
+func newSavedDraw(assignments []SecretSantaAssignment, fingerprint string) *savedDraw {
+	d := &savedDraw{Fingerprint: fingerprint, Assignments: make([]savedAssignment, len(assignments))}
 	for i, a := range assignments {
 		d.Assignments[i] = savedAssignment{From: a.From.Person.Id, To: a.To.Person.Id}
 	}
@@ -43,10 +53,63 @@ func (d *savedDraw) sentCount() int {
 	return n
 }
 
-// resolve turns the saved ids back into assignments, and refuses a draw that no
-// longer matches the data file.
-func (d *savedDraw) resolve(byID map[string]Resident) ([]SecretSantaAssignment, error) {
+func (d *savedDraw) unconfirmed() []string {
+	var ids []string
+	for _, a := range d.Assignments {
+		if a.Unconfirmed && !a.Sent {
+			ids = append(ids, a.From)
+		}
+	}
+	return ids
+}
+
+// anyEmailOut reports whether any email from this draw was sent or may have been.
+func (d *savedDraw) anyEmailOut() bool {
+	return d.sentCount() > 0 || len(d.unconfirmed()) > 0
+}
+
+// markSent records givers whose email the organizer has confirmed arrived.
+func (d *savedDraw) markSent(giverIDs []string) error {
+	for _, id := range giverIDs {
+		found := false
+		for i := range d.Assignments {
+			if d.Assignments[i].From == id {
+				d.Assignments[i].Sent = true
+				d.Assignments[i].Unconfirmed = false
+				found = true
+			}
+		}
+		if !found {
+			return fmt.Errorf("-mark-sent: %q is not a giver in the saved draw", id)
+		}
+	}
+	return nil
+}
+
+// drawFingerprint hashes everything that decides who may draw whom and where
+// each email goes: the people, their actor_id, email and household, and the rules.
+func drawFingerprint(addresses []Address, rules RulesConfig) string {
+	var lines []string
+	for _, a := range addresses {
+		for _, p := range a.Residents {
+			lines = append(lines, strings.Join([]string{
+				p.Id, p.ActorId, normalizeEmail(p.Email), householdKey(a),
+			}, "\x1f"))
+		}
+	}
+	slices.Sort(lines)
+	lines = append(lines, "allow_same_residence_exchange="+strconv.FormatBool(rules.AllowSameResidenceExchange))
+
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+// resolve turns the saved ids back into assignments and re-checks every pairing
+// rule against the current data file, so an edited actor_id, email or address
+// can't turn a saved draw into one that tells someone their own Secret Santa.
+func (d *savedDraw) resolve(byID map[string]Resident, rules RulesConfig) ([]SecretSantaAssignment, error) {
 	saved := make([]string, 0, len(d.Assignments))
+	received := make([]string, 0, len(d.Assignments))
 	out := make([]SecretSantaAssignment, 0, len(d.Assignments))
 
 	for _, a := range d.Assignments {
@@ -56,13 +119,11 @@ func (d *savedDraw) resolve(byID map[string]Resident) ([]SecretSantaAssignment, 
 			return nil, errStaleDraw
 		}
 		actor := actorFor(from, byID)
-		// A draw saved before the shared-inbox rule, or before an email or
-		// actor_id was edited, could send someone their own Secret Santa.
-		if from.Person.Id == to.Person.Id || actor.Person.Id == to.Person.Id ||
-			normalizeEmail(actor.Person.Email) == normalizeEmail(to.Person.Email) {
-			return nil, errUnsafeDraw
+		if !canGive(from, to, actor.Person, rules) {
+			return nil, fmt.Errorf("%w (giver %q)", errUnsafeDraw, a.From)
 		}
 		saved = append(saved, a.From)
+		received = append(received, a.To)
 		out = append(out, SecretSantaAssignment{From: from, To: to, Actor: actor})
 	}
 
@@ -71,17 +132,22 @@ func (d *savedDraw) resolve(byID map[string]Resident) ([]SecretSantaAssignment, 
 		current = append(current, id)
 	}
 	slices.Sort(saved)
+	slices.Sort(received)
 	slices.Sort(current)
-	if !slices.Equal(saved, current) {
+	if !slices.Equal(saved, current) || !slices.Equal(received, current) {
 		return nil, errStaleDraw
 	}
 
 	return out, nil
 }
 
-var errUnsafeDraw = errors.New("the saved draw would send someone the email that names their own Secret Santa (shared email or actor_id). Delete the assignments file to draw again")
+var (
+	errUnsafeDraw = errors.New("the saved draw breaks a pairing rule with the current data file and settings (for example, an email would now reach the person it names as the recipient). Delete the assignments file to draw again")
 
-var errStaleDraw = errors.New("the saved draw doesn't match the people in the data file. Delete the assignments file to draw again")
+	errStaleDraw = errors.New("the saved draw doesn't match the people in the data file. Delete the assignments file to draw again")
+
+	errChangedBeforeSend = errors.New("people's details or the rules changed since this draw was made, and no email from it has gone out yet. Delete the assignments file to draw again with the current details")
+)
 
 func loadSavedDraw(path string) (*savedDraw, error) {
 	data, err := os.ReadFile(path)
