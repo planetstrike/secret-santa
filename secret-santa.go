@@ -196,7 +196,54 @@ func validateData(addresses []Address) error {
 			}
 		}
 	}
+	return validateSharedEmails(addresses)
+}
+
+// validateSharedEmails allows two people to share an email address only when
+// one of them buys on behalf of the other (actor_id). Anyone else sharing an
+// inbox could read the email that names them as a recipient.
+func validateSharedEmails(addresses []Address) error {
+	byEmail := map[string][]Person{}
+	var order []string
+	for _, address := range addresses {
+		for _, person := range address.Residents {
+			key := normalizeEmail(person.Email)
+			if _, seen := byEmail[key]; !seen {
+				order = append(order, key)
+			}
+			byEmail[key] = append(byEmail[key], person)
+		}
+	}
+
+	for _, key := range order {
+		people := byEmail[key]
+		if len(people) < 2 {
+			continue
+		}
+		if len(people) == 2 && actorLinked(people[0], people[1]) {
+			continue
+		}
+		ids := make([]string, len(people))
+		for i, p := range people {
+			ids[i] = fmt.Sprintf("%q", p.Id)
+		}
+		return fmt.Errorf("data file error: %s share the email address %q. Two people may share an email only when one buys on behalf of the other (one's \"actor_id\" is the other's \"id\")",
+			strings.Join(ids, ", "), key)
+	}
 	return nil
+}
+
+func actorLinked(a, b Person) bool {
+	return a.ActorId == b.Id || b.ActorId == a.Id
+}
+
+// normalizeEmail returns the bare address in lower case, so "Jo <JO@x.com>"
+// and " jo@x.com" compare equal.
+func normalizeEmail(s string) string {
+	if addr, err := mail.ParseAddress(s); err == nil {
+		s = addr.Address
+	}
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
 func dataError(message string, value any) error {

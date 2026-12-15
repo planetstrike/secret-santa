@@ -54,6 +54,9 @@ func checkDraw(t *testing.T, addresses []Address, rules RulesConfig, as []Secret
 		if a.Actor.Person.Id == to.Id {
 			t.Fatalf("%s's email goes to %s, who is also the recipient", f.Id, to.Id)
 		}
+		if normalizeEmail(a.Actor.Person.Email) == normalizeEmail(to.Email) {
+			t.Fatalf("%s's email lands in recipient %s's inbox", f.Id, to.Id)
+		}
 		if f.ActorId != "" && a.Actor.Person.Id != f.ActorId {
 			t.Fatalf("%s's email should go to actor %s, went to %s", f.Id, f.ActorId, a.Actor.Person.Id)
 		}
@@ -306,5 +309,107 @@ func TestStaleDrawRejected(t *testing.T) {
 	data[2].Residents = append(data[2].Residents, person("c3", ""))
 	if _, err := draw.resolve(createResidentMap(data)); !errors.Is(err, errStaleDraw) {
 		t.Fatalf("adding a person should invalidate the saved draw, got %v", err)
+	}
+}
+
+func withEmail(p Person, email string) Person { p.Email = email; return p }
+
+func TestSharedEmailValidation(t *testing.T) {
+	cases := map[string]struct {
+		people []Person
+		ok     bool
+	}{
+		"not linked":                   {[]Person{withEmail(person("a", ""), "fam@example.com"), withEmail(person("b", ""), "fam@example.com")}, false},
+		"case and spacing still match": {[]Person{withEmail(person("a", ""), "Fam@Example.com"), withEmail(person("b", ""), " fam@example.com ")}, false},
+		"display name still matches":   {[]Person{withEmail(person("a", ""), "Fam <fam@example.com>"), withEmail(person("b", ""), "fam@example.com")}, false},
+		"on-behalf pair":               {[]Person{withEmail(person("a", "b"), "fam@example.com"), withEmail(person("b", ""), "FAM@example.com")}, true},
+		"on-behalf pair, reversed":     {[]Person{withEmail(person("a", ""), "fam@example.com"), withEmail(person("b", "a"), "fam@example.com")}, true},
+		"three on one inbox": {[]Person{
+			withEmail(person("a", "b"), "fam@example.com"), withEmail(person("b", ""), "fam@example.com"), withEmail(person("c", ""), "fam@example.com"),
+		}, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			data := []Address{house("1 A", "X", c.people...), house("2 B", "X", person("z1", ""), person("z2", ""))}
+			err := validateData(data)
+			if c.ok && err != nil {
+				t.Fatalf("expected valid, got %v", err)
+			}
+			if !c.ok && (err == nil || !strings.Contains(err.Error(), "share the email address")) {
+				t.Fatalf("expected shared-email error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestSharedInboxPairNeverDrawsEachOther(t *testing.T) {
+	// a's email goes to b, and both read the same inbox, so neither may draw
+	// the other in either direction.
+	data := []Address{
+		house("1 A St", "Mesa", withEmail(person("a", "b"), "fam@example.com"), withEmail(person("b", ""), "fam@example.com")),
+		house("2 B St", "Mesa", person("c", ""), person("d", "")),
+	}
+	if err := validateData(data); err != nil {
+		t.Fatal(err)
+	}
+	rules := RulesConfig{AllowSameResidenceExchange: true}
+	for seed := uint64(0); seed < 5000; seed++ {
+		as, err := generateSecretSantaAssignments(data, rules, testRNG(seed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDraw(t, data, rules, as)
+		for _, a := range as {
+			if a.From.Person.Id == "b" && a.To.Person.Id == "a" {
+				t.Fatal("b drew a, so a would read b's email in the shared inbox")
+			}
+		}
+	}
+}
+
+func TestSavedDrawCheckedForSharedInbox(t *testing.T) {
+	data := []Address{
+		house("1 A St", "Mesa", withEmail(person("a", "b"), "fam@example.com"), withEmail(person("b", ""), "fam@example.com")),
+		house("2 B St", "Mesa", person("c", ""), person("d", "")),
+	}
+	// A draw from before this rule: b gives to a through their shared inbox.
+	draw := &savedDraw{Assignments: []savedAssignment{
+		{From: "a", To: "c"}, {From: "b", To: "a"}, {From: "c", To: "d"}, {From: "d", To: "b"},
+	}}
+	if _, err := draw.resolve(createResidentMap(data)); !errors.Is(err, errUnsafeDraw) {
+		t.Fatalf("expected the saved draw to be refused, got %v", err)
+	}
+}
+
+func TestRunStopsOnSharedEmailBeforeDrawing(t *testing.T) {
+	dir := t.TempDir()
+	dataFile := filepath.Join(dir, "data.json")
+	assignments := filepath.Join(dir, "assignments.json")
+	data := []Address{
+		house("1 A St", "Mesa", withEmail(person("a", ""), "fam@example.com"), person("b", "")),
+		house("2 B St", "Mesa", withEmail(person("c", ""), "FAM@example.com"), person("d", "")),
+	}
+	writeJSON(t, dataFile, data)
+	cfgFile := filepath.Join(dir, "config.json")
+	writeJSON(t, cfgFile, Config{
+		DataFile:         dataFile,
+		HTMLTemplateFile: "example_template.html",
+		AssignmentsFile:  assignments,
+		SMTP:             SMTPConfig{Enabled: true, Host: "unused.invalid", Port: 587, SenderEmail: "santa@example.com"},
+	})
+
+	err := run(cfgFile)
+	if err == nil || !strings.Contains(err.Error(), "share the email address") {
+		t.Fatalf("expected shared-email error, got %v", err)
+	}
+	if _, statErr := os.Stat(assignments); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("no draw should be saved when validation fails")
+	}
+}
+
+func writeJSON(t *testing.T, path string, v any) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(toJson(v)), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

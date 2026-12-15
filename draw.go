@@ -47,14 +47,15 @@ func normalize(s string) string {
 	return b.String()
 }
 
-// canGive reports whether from may be assigned to buy for to.
-func canGive(from, to Resident, rules RulesConfig) bool {
+// canGive reports whether from may be assigned to buy for to. deliverTo is
+// the person whose inbox gets from's email (their actor, or from themselves).
+func canGive(from, to Resident, deliverTo Person, rules RulesConfig) bool {
 	if from.Person.Id == to.Person.Id {
 		return false
 	}
-	// from's email goes to their actor. If the actor is also the recipient, the
-	// actor would read who their own Secret Santa is.
-	if from.Person.ActorId != "" && from.Person.ActorId == to.Person.Id {
+	// If the email naming to as the recipient lands in to's own inbox (they are
+	// from's actor, or share an inbox with them), to learns their Secret Santa.
+	if deliverTo.Id == to.Person.Id || normalizeEmail(deliverTo.Email) == normalizeEmail(to.Person.Email) {
 		return false
 	}
 	if !rules.AllowSameResidenceExchange && householdKey(from.Address) == householdKey(to.Address) {
@@ -120,9 +121,10 @@ func attemptSecretSantaAssignments(residents []Resident, byID map[string]Residen
 	candidates := make([]int, 0, len(remaining))
 
 	for _, from := range givers {
+		actor := actorFor(from, byID)
 		candidates = candidates[:0]
 		for i, to := range remaining {
-			if canGive(from, to, rules) {
+			if canGive(from, to, actor.Person, rules) {
 				candidates = append(candidates, i)
 			}
 		}
@@ -137,7 +139,7 @@ func attemptSecretSantaAssignments(residents []Resident, byID map[string]Residen
 		assignments = append(assignments, SecretSantaAssignment{
 			From:  from,
 			To:    to,
-			Actor: actorFor(from, byID),
+			Actor: actor,
 		})
 	}
 

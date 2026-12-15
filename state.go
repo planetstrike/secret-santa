@@ -55,8 +55,15 @@ func (d *savedDraw) resolve(byID map[string]Resident) ([]SecretSantaAssignment, 
 		if !okFrom || !okTo {
 			return nil, errStaleDraw
 		}
+		actor := actorFor(from, byID)
+		// A draw saved before the shared-inbox rule, or before an email or
+		// actor_id was edited, could send someone their own Secret Santa.
+		if from.Person.Id == to.Person.Id || actor.Person.Id == to.Person.Id ||
+			normalizeEmail(actor.Person.Email) == normalizeEmail(to.Person.Email) {
+			return nil, errUnsafeDraw
+		}
 		saved = append(saved, a.From)
-		out = append(out, SecretSantaAssignment{From: from, To: to, Actor: actorFor(from, byID)})
+		out = append(out, SecretSantaAssignment{From: from, To: to, Actor: actor})
 	}
 
 	current := make([]string, 0, len(byID))
@@ -71,6 +78,8 @@ func (d *savedDraw) resolve(byID map[string]Resident) ([]SecretSantaAssignment, 
 
 	return out, nil
 }
+
+var errUnsafeDraw = errors.New("the saved draw would send someone the email that names their own Secret Santa (shared email or actor_id). Delete the assignments file to draw again")
 
 var errStaleDraw = errors.New("the saved draw doesn't match the people in the data file. Delete the assignments file to draw again")
 
